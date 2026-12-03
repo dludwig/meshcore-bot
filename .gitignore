@@ -127,6 +127,7 @@ logs/
 local/*
 config.ini
 config.min.ini
+config_*.ini*
 *.db
 *.db-wal
 *.db-shm
@@ -200,3 +201,4 @@ aqi_http_cache.sqlite
 
 # Local git worktrees (each is its own checkout; never commit them as gitlinks)
 .worktrees/
+
