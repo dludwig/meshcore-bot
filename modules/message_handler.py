@@ -7,6 +7,7 @@ Processes incoming messages and routes them to appropriate command handlers
 import asyncio
 import copy
 import hmac as hmac_mod  # noqa: F401  importable from this module on dev
+import random
 import time
 from collections import OrderedDict
 from collections.abc import (
@@ -1096,6 +1097,87 @@ class MessageHandler(MeshGraphRecorderMixin, ContactEventsMixin, RfCorrelationMi
             if stats_command:
                 stats_command.record_message(message)
                 stats_command.record_path_stats(message)
+
+        if (
+            not message.is_dm
+            and random.random() < 0.66
+            and message.channel
+            and message.channel.lower() == "public"
+            and message.content
+            and (
+                message.content.lower().startswith("test")
+                or message.content.lower().startswith("ping")
+                or message.content.lower().startswith("pong")
+                or message.content.lower().startswith("testing")
+            )
+        ):
+            a = [
+                "hey. Welcome to the mesh!",
+                "Yo,",
+                "Dude..",
+                "hello,",
+                "Hey,",
+                "Hi,",
+                "",
+                "it works!",
+                "test success.",
+                "tested. Welcome to the mesh.",
+                "tested. Welcome to the meh!",
+                "test success.",
+                "ack!",
+                "Welcome to the mesh.",
+                "Welcome to the meh.",
+                "Welcome to the meh ",
+                "Welcome to the meh 🤷",
+                "Welcome to the meh 🤷‍♀️",
+                "Welcome to the meh 🤷‍♂️",
+                "Pong!",
+                "Success.",
+                "Many fars!",
+                "ACK!",
+                "Several fars",
+            ]
+            b = ["--", "", "...", "", ""]
+            c = [
+                "Try",
+                "Use",
+                "Check out",
+                "For testing:",
+                "Bot channels:",
+                "",
+                "Test over here:",
+                "Test over here:",
+                "Test bots here:",
+                "Test here:",
+                "far measurements available here:",
+            ]
+            d = [
+                "#meshbud #foobot",
+                "#test or #testing",
+                "#testing",
+                "#testing and #test",
+                "#test #testing #meshbud #foobot",
+                "#bot #foobot",
+                "https://corescope.wcmesh.com/#/channels",
+            ]
+            sender = f"@[{message.sender_id}] " if message and message.sender_id else ""
+            message_text = (
+                sender
+                + random.choice(a)
+                + " "
+                + random.choice(b)
+                + " "
+                + random.choice(c)
+                + " "
+                + random.choice(d)
+            )
+            self.logger.warning(
+                f"DJL responding in {message.channel} to {message.content} with {message_text}"
+            )
+            await self.bot.command_manager.send_channel_message(
+                message.channel, message_text
+            )
+            return
 
         # Check greeter command for public channel messages (BEFORE general message filtering)
         # This allows greeter to work on its own configured channels even if not in monitor_channels
