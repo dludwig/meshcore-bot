@@ -6,15 +6,21 @@ show which placeholders the field takes (and, for piped templates, the filters),
 and the preview endpoint renders a piped template against sample messages with
 :func:`render_preview`.
 
-Three template syntaxes exist, and a field must say which one it uses, because a
+Two template syntaxes exist, and a field must say which one it uses, because a
 reference that offered filters to a ``str.format`` field would be wrong:
 
 - ``piped``: :mod:`modules.response_template` (``{field|filter:arg}``, quoted
-  literals, conditionals). Used by the test reply and the path reply prefix.
+  literals, conditionals). Used by the test reply, the multitest reply and the
+  path reply prefix.
 - ``format``: Python ``str.format``. Placeholders only, no filters. What an
-  unknown name does depends on the plugin (the greeter sends nothing, multitest
-  falls back to its default), so each such field names a renderer in
-  :data:`FORMAT_PREVIEWS` that reproduces its plugin's handling.
+  unknown name does depends on the plugin (the greeter sends nothing, the
+  weather formats fall back to their default), so each such field names a
+  renderer in :data:`PREVIEW_RENDERERS` that reproduces its plugin's handling.
+  A piped field names one too when its sample values come from the plugin's
+  other settings, as multitest's paths follow the saved path layout, or when
+  the plugin picks its engine per template: multitest's reply is piped only when
+  it uses piped syntax, and renders any other template with ``str.format`` as it
+  always has.
 
 The catalog here is data for the UI. The fields themselves come from the
 commands that render them; ``tests/test_template_reference.py`` keeps the
@@ -27,8 +33,9 @@ import configparser
 import dataclasses
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 
 from .models import MeshMessage
 from .response_template import format_piped_template
@@ -115,8 +122,16 @@ _EXTRA_PLACEHOLDERS: dict[str, tuple[str, Any]] = {
     "path_names": (
         "Route as short repeater names (BlackHls▸KalamaSum▸KelsoG3); a hop without a "
         "confident 2- or 3-byte match keeps its hex prefix",
-        {"multibyte": "BlackHls▸KalamaSum▸e5f6", "onebyte": "a1▸c3▸e5", "direct": "Direct"},
+        {
+            "multibyte": "BlackHls▸KalamaSum▸e5f6",
+            "onebyte": "a1▸c3▸e5",
+            "direct": "Direct",
+        },
     ),
+    # Multitest. The preview overrides {paths} with the saved path layout.
+    "path_count": ("Number of unique paths heard", "3"),
+    "paths": ("The paths, laid out per Path layout", "a1,b7,e5\na1,c3,e5\na1,c3,f2"),
+    "listening_duration": ("Seconds the bot listened", "6"),
 }
 
 ALL_PLACEHOLDERS = {**_MESSAGE_PLACEHOLDERS, **_EXTRA_PLACEHOLDERS}
@@ -178,12 +193,12 @@ def template_spec(
     syntax: str,
     placeholders: tuple[str, ...] | list[str] | dict[str, str],
     *,
-    notes: Optional[list[str]] = None,
+    notes: list[str] | None = None,
     escapes: bool = True,
-    samples: Optional[dict[str, Any]] = None,
-    blank_default: Optional[str] = None,
-    blank_config: Optional[tuple[str, str]] = None,
-    preview: Optional[str] = None,
+    samples: dict[str, Any] | None = None,
+    blank_default: str | None = None,
+    blank_config: tuple[str, str] | None = None,
+    preview: str | None = None,
 ) -> dict[str, Any]:
     """Build the ``"template"`` attribute of a settings_schema field.
 
@@ -194,10 +209,12 @@ def template_spec(
     ``{name: value_or_{scenario_id: value}}``. ``blank_default`` is the
     template the plugin uses when the field is blank, which the preview renders
     in that case; ``blank_config`` is a ``(section, key)`` the plugin tries
-    first. ``preview`` names the :data:`FORMAT_PREVIEWS` renderer for a
-    ``format`` field; piped fields always preview.
+    first. ``preview`` names the :data:`PREVIEW_RENDERERS` entry that reproduces
+    the plugin's own handling: required for a ``format`` field, optional for a
+    piped one whose sample values depend on the plugin's other settings
+    (multitest's path layout). A piped field without one previews generically.
     """
-    if preview is not None and preview not in FORMAT_PREVIEWS:
+    if preview is not None and preview not in PREVIEW_RENDERERS:
         raise ValueError(f"unknown format preview {preview!r}")
     if syntax not in ("piped", "format"):
         raise ValueError(f"unknown template syntax {syntax!r}")
@@ -222,10 +239,10 @@ def template_spec(
         spec["syntax_notes"] = PIPED_SYNTAX_NOTES
         spec["previewable"] = True
         spec["sample_note"] = "Sample values from a message by Alice."
-    elif preview:
+    if preview:
         spec["preview"] = preview
         spec["previewable"] = True
-        spec["sample_note"] = FORMAT_PREVIEWS[preview][1]
+        spec["sample_note"] = PREVIEW_RENDERERS[preview][1]
     return spec
 
 
@@ -254,7 +271,7 @@ def _sample(value: Any, scenario_id: str) -> str:
 
 
 def _row(
-    row_id: str, label: str, output: str, error: Optional[str] = None
+    row_id: str, label: str, output: str, error: str | None = None
 ) -> dict[str, Any]:
     row: dict[str, Any] = {
         "id": row_id,
@@ -289,17 +306,17 @@ def _oversized_format_spec(text: str) -> bool:
 
 
 Preview = dict[str, Any]
-Renderer = Callable[[dict[str, Any], str, Optional[configparser.ConfigParser]], Preview]
+Renderer = Callable[[dict[str, Any], str, configparser.ConfigParser | None], Preview]
 
 
-def _preview(rows: list[dict[str, Any]], note: Optional[str] = None) -> Preview:
+def _preview(rows: list[dict[str, Any]], note: str | None = None) -> Preview:
     return {"scenarios": rows, "note": note}
 
 
 def render_preview(
     spec: dict[str, Any],
     template: str,
-    config: Optional[configparser.ConfigParser] = None,
+    config: configparser.ConfigParser | None = None,
 ) -> Preview:
     """Render a template field as its plugin would, against sample data.
 
@@ -311,12 +328,16 @@ def render_preview(
     template that change the output (a [Keywords] fallback, the multitest path
     layout, the MQTT length limit); without it the defaults apply.
     """
-    if spec.get("syntax") == "piped":
-        return _preview_piped(spec, template, config)
-    renderer = FORMAT_PREVIEWS.get(spec.get("preview") or "")
+    renderer = PREVIEW_RENDERERS.get(spec.get("preview") or "")
     if renderer is None:
+        if spec.get("syntax") == "piped":
+            return _preview_piped(spec, template, config)
         raise ValueError("this template field has no preview")
-    if _oversized_format_spec(template):
+    # Only str.format evaluates a `{field:spec}`; a piped template reads the
+    # whole `field:spec` as a name it does not have and renders nothing. A piped
+    # field whose plugin can fall back to str.format (multitest) checks this in
+    # its own renderer, once it knows which engine applies.
+    if spec.get("syntax") != "piped" and _oversized_format_spec(template):
         return _preview(
             [
                 _row(
@@ -331,8 +352,8 @@ def render_preview(
 
 
 def _config_get(
-    config: Optional[configparser.ConfigParser], section: str, key: str
-) -> Optional[str]:
+    config: configparser.ConfigParser | None, section: str, key: str
+) -> str | None:
     if (
         config is None
         or not config.has_section(section)
@@ -343,7 +364,10 @@ def _config_get(
 
 
 def _preview_piped(
-    spec: dict[str, Any], template: str, config: Optional[configparser.ConfigParser]
+    spec: dict[str, Any],
+    template: str,
+    config: configparser.ConfigParser | None,
+    samples: dict[str, Any] | None = None,
 ) -> Preview:
     """Render a piped template against every sample scenario.
 
@@ -352,6 +376,11 @@ def _preview_piped(
     then ``blank_default``) and, when the field takes them, escape sequences are
     decoded. The ``shorten`` filter gets no config, so it passes the URL through
     instead of calling the shortener.
+
+    ``samples`` are extra field values from the field's own renderer, for the
+    ones the catalog cannot know on its own (multitest's paths follow the saved
+    path layout). They take precedence over the field's ``samples`` and the
+    catalog's.
     """
     text = _strip_quotes(template.strip()).strip()
     note = None
@@ -367,24 +396,119 @@ def _preview_piped(
     if spec.get("escapes", True):
         text = decode_escape_sequences(text)
 
-    overrides = spec.get("samples") or {}
-    names = [p["name"] for p in spec.get("placeholders", [])]
     results = []
+    for scenario, fields in _scenario_fields(spec, samples):
+        output = format_piped_template(
+            text,
+            {k: str(v) for k, v in fields.items()},
+            message=_scenario_message(scenario),
+        )
+        results.append(_row(scenario["id"], scenario["label"], output))
+    return _preview(results, note)
+
+
+def _scenario_fields(
+    spec: dict[str, Any], samples: dict[str, Any] | None = None
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Each sample scenario with the field values a template is rendered with.
+
+    ``samples`` (from a field's own renderer) win over the field's ``samples``,
+    which win over the catalog's. Values keep their type, so a ``str.format``
+    spec such as ``{path_count:03d}`` sees an int where the command passes one.
+    """
+    overrides = {**(spec.get("samples") or {}), **(samples or {})}
+    names = [p["name"] for p in spec.get("placeholders", [])]
+    out = []
     for scenario in SCENARIOS:
         sid = scenario["id"]
-        fields = {}
+        fields: dict[str, Any] = {}
         for name in names:
             override = overrides.get(name)
             if override is not None and (
                 not isinstance(override, dict) or sid in override
             ):
-                fields[name] = _sample(override, sid)
+                fields[name] = override[sid] if isinstance(override, dict) else override
             elif name in ALL_PLACEHOLDERS:
                 fields[name] = _sample(ALL_PLACEHOLDERS[name][1], sid)
-        output = format_piped_template(
-            text, fields, message=_scenario_message(scenario)
+        out.append((scenario, fields))
+    return out
+
+
+_MULTITEST_PATHS = ["a1,c3,e5", "a1,b7,e5", "a1,c3,f2"]
+
+
+def _preview_multitest(
+    spec: dict[str, Any], template: str, config: configparser.ConfigParser | None
+) -> Preview:
+    """As MultitestCommand's reply: the saved path layout, then whichever engine
+    the command would pick for this template.
+
+    A template with piped syntax (and none that only str.format reads) previews
+    as a piped template; any other renders with ``str.format``, the way multitest
+    always has, sending its default reply when the template fails. Only
+    ``{paths}``, ``{path_count}`` and ``{listening_duration}`` need supplying
+    here; every other field is a message placeholder the scenarios describe.
+    """
+    from .commands.multitest_command import (
+        _condense_path_lines,
+        _decode_legacy_escapes,
+        _parse_condense_paths_mode,
+        _template_engine,
+    )
+
+    mode = _parse_condense_paths_mode(
+        _config_get(config, "Multitest_Command", "condense_paths") or "true"
+    )
+    paths = sorted(_MULTITEST_PATHS)
+    paths_text = (
+        _condense_path_lines(paths, mode) if mode != "off" else "\n".join(paths)
+    )
+    samples = {"paths": paths_text, "path_count": len(paths), "listening_duration": 6}
+
+    text = _strip_quotes(template.strip()).strip()
+    if not text or _template_engine(text) == "piped":
+        return _preview_piped(spec, template, config, samples)
+
+    if _oversized_format_spec(text):
+        return _preview(
+            [
+                _row(
+                    "template",
+                    "Template",
+                    "",
+                    f"A format width or precision over {_MAX_FORMAT_WIDTH} isn't previewed.",
+                )
+            ]
         )
-        results.append(_row(sid, scenario["label"], output))
+    text = _decode_legacy_escapes(text)
+    default = f"Paths({len(paths)}):\n{paths_text}"
+    note = (
+        "No |filter or quoted literal, so multitest renders this with str.format, as it always has: "
+        "{{ }} and format specs work, and filters don't."
+    )
+    results = []
+    for scenario, fields in _scenario_fields(spec, samples):
+        sid, label = scenario["id"], scenario["label"]
+        try:
+            results.append(_row(sid, label, text.format(**fields)))
+        except (KeyError, ValueError, IndexError, AttributeError) as exc:
+            results.append(
+                _row(
+                    sid,
+                    label,
+                    default,
+                    f"{_describe_format_error(exc)}. Multitest sends its default format instead.",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - shows what reaches the command's caller
+            results.append(
+                _row(
+                    sid,
+                    label,
+                    "",
+                    f"{_describe_format_error(exc)}. The multitest reply fails.",
+                )
+            )
     return _preview(results, note)
 
 
@@ -393,7 +517,7 @@ def _preview_piped(
 _SAVES_DEFAULT = "The field is blank; saving it stores the default, shown here."
 
 
-def _blank_or(spec: dict[str, Any], template: str) -> tuple[str, Optional[str]]:
+def _blank_or(spec: dict[str, Any], template: str) -> tuple[str, str | None]:
     """The template a blank field saves as (the schema default), with a note saying so."""
     text = template.strip()
     if text or not spec.get("blank_default"):
@@ -437,7 +561,7 @@ def _greeting_rows(text: str, row_id: str, label: str) -> list[dict[str, Any]]:
 
 
 def _preview_greeting(
-    spec: dict[str, Any], template: str, config: Optional[configparser.ConfigParser]
+    spec: dict[str, Any], template: str, config: configparser.ConfigParser | None
 ) -> Preview:
     text, note = _blank_or(spec, template)
     return _preview(
@@ -446,7 +570,7 @@ def _preview_greeting(
 
 
 def _preview_channel_greetings(
-    spec: dict[str, Any], template: str, config: Optional[configparser.ConfigParser]
+    spec: dict[str, Any], template: str, config: configparser.ConfigParser | None
 ) -> Preview:
     from .commands.greeter_command import parse_channel_greetings
 
@@ -479,7 +603,7 @@ _MESH_INFO_SAMPLE = {
 
 
 def _preview_mesh_info(
-    spec: dict[str, Any], template: str, config: Optional[configparser.ConfigParser]
+    spec: dict[str, Any], template: str, config: configparser.ConfigParser | None
 ) -> Preview:
     text, note = _blank_or(spec, template)
     text = decode_escape_sequences(text)
@@ -498,69 +622,6 @@ def _preview_mesh_info(
                 )
             ],
             note,
-        )
-
-
-_MULTITEST_PATHS = ["a1,c3,e5", "a1,b7,e5", "a1,c3,f2"]
-
-
-def _preview_multitest(
-    spec: dict[str, Any], template: str, config: Optional[configparser.ConfigParser]
-) -> Preview:
-    """As MultitestCommand._load_config and its reply: layout, decoding, default on error."""
-    from .commands.multitest_command import (
-        _condense_path_lines,
-        _parse_condense_paths_mode,
-    )
-
-    mode = _parse_condense_paths_mode(
-        _config_get(config, "Multitest_Command", "condense_paths") or "true"
-    )
-    paths = sorted(_MULTITEST_PATHS)
-    paths_text = (
-        _condense_path_lines(paths, mode) if mode != "off" else "\n".join(paths)
-    )
-    sample = {
-        "sender": "Alice",
-        "path_count": len(paths),
-        "paths": paths_text,
-        "listening_duration": 6,
-    }
-    default = f"Paths({len(paths)}):\n{paths_text}"
-
-    text = _strip_quotes(template.strip()).strip()
-    if not text:
-        return _preview(
-            [_row("reply", "Reply", default)],
-            "The field is blank, so multitest uses its default format.",
-        )
-    try:
-        text = text.encode("latin-1").decode("unicode_escape")
-    except (UnicodeDecodeError, UnicodeEncodeError):
-        pass
-    try:
-        return _preview([_row("reply", "Reply", text.format(**sample))])
-    except (KeyError, ValueError) as exc:
-        return _preview(
-            [
-                _row(
-                    "reply",
-                    "Reply",
-                    default,
-                    f"{_describe_format_error(exc)}. Multitest sends its default format instead.",
-                )
-            ]
-        )
-    except Exception as exc:  # noqa: BLE001 - shows what reaches the command's caller
-        return _preview(
-            [
-                _row(
-                    "reply",
-                    "Reply",
-                    "",
-                    f"{_describe_format_error(exc)}. The multitest reply fails.",
-                )
-            ]
         )
 
 
@@ -609,7 +670,7 @@ def _mqtt_reply_for_error(err: str) -> str:
 
 
 def _preview_mqtt_json(
-    spec: dict[str, Any], template: str, config: Optional[configparser.ConfigParser]
+    spec: dict[str, Any], template: str, config: configparser.ConfigParser | None
 ) -> Preview:
     """Through format_mqtt_weather_payload, with the configured length limit."""
     from .clients.mqtt_weather import (
@@ -653,12 +714,12 @@ class _WarningCatcher:
 
 
 def _temperature_preview(
-    key: str, high: Optional[int], low: Optional[int], label: str
+    key: str, high: int | None, low: int | None, label: str
 ) -> Renderer:
     """Preview one [Weather] temperature_*_format through utils.format_temperature_high_low."""
 
     def render(
-        spec: dict[str, Any], template: str, config: Optional[configparser.ConfigParser]
+        spec: dict[str, Any], template: str, config: configparser.ConfigParser | None
     ) -> Preview:
         from .utils import format_temperature_high_low
 
@@ -707,7 +768,7 @@ def _temperature_preview(
 
 
 # name -> (renderer, description of the sample data shown under the preview)
-FORMAT_PREVIEWS: dict[str, tuple[Renderer, str]] = {
+PREVIEW_RENDERERS: dict[str, tuple[Renderer, str]] = {
     "greeting": (
         _preview_greeting,
         "Greeting a user named Alice. Mesh info, when on, is added to the last message.",
@@ -722,7 +783,8 @@ FORMAT_PREVIEWS: dict[str, tuple[Renderer, str]] = {
     ),
     "multitest": (
         _preview_multitest,
-        "Alice heard over 3 paths in 6 seconds, laid out per the saved Path layout.",
+        "Alice heard over 3 paths in 6 seconds, laid out per the saved Path layout; "
+        "the other values come from her triggering message.",
     ),
     "mqtt_json": (
         _preview_mqtt_json,
