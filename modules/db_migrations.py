@@ -17,7 +17,7 @@ Never modify or remove an existing migration — add a new one instead.
 import logging
 import re
 import sqlite3
-from typing import Callable
+from collections.abc import Callable
 
 # ---------------------------------------------------------------------------
 # Helper utilities
@@ -972,6 +972,17 @@ def _m0026_neighbor_inbound_snr(cursor: sqlite3.Cursor) -> None:
         _add_column(cursor, "neighbor_observations", "snr_in", "REAL")
 
 
+def _m0027_pending_feed_order(cursor: sqlite3.Cursor) -> None:
+    """Seek directly to a feed's next pending message, skipping sent history."""
+    if not _table_exists(cursor, "feed_message_queue"):
+        return
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_fmq_pending_feed_order
+        ON feed_message_queue(feed_id, priority DESC, queued_at, id)
+        WHERE sent_at IS NULL
+    """)
+
+
 # ---------------------------------------------------------------------------
 # Migration registry — append new entries here, never remove or reorder.
 # ---------------------------------------------------------------------------
@@ -1053,6 +1064,7 @@ MIGRATIONS: list[MigrationEntry] = [
     (24, "regional flood scope tallies and warning events", _m0024_region_scope_tables),
     (25, "watchduty tables", _m0025_watchduty_tables),
     (26, "neighbor discovery: inbound snr", _m0026_neighbor_inbound_snr),
+    (27, "feed_message_queue: pending order per feed", _m0027_pending_feed_order),
 ]
 
 
